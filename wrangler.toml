@@ -1,0 +1,8 @@
+name = "school-management-portal"
+compatibility_date = "2025-12-01"
+pages_build_output_dir = "public"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "school_db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
