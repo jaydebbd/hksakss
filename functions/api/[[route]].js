@@ -1,5 +1,5 @@
 // Cloudflare Pages Functions Unified Secure API Router
-// Handles Public Data, Auth (HMAC-SHA256 Signed HttpOnly Cookie), RBAC Permissions, and CRUD
+// Handles Public Data, Auth (SHA-256 Cookie Session), RBAC Permissions, and CRUD
 
 const COOKIE_NAME = "school_session";
 const SECRET_SALT = "CHANGE_THIS_TO_A_STRONG_RANDOM_SECRET_KEY_2026";
@@ -7,7 +7,26 @@ const SECRET_SALT = "CHANGE_THIS_TO_A_STRONG_RANDOM_SECRET_KEY_2026";
 async function sha256Hex(text) {
   const data = new TextEncoder().encode(text);
   const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("");
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function safeParsePermissions(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (raw === "all") return ["all"];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+    if (typeof parsed === "string") return [parsed];
+    return [];
+  } catch {
+    return String(raw)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
 }
 
 async function signSession(payloadObj, secret) {
@@ -40,21 +59,22 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      ...extraHeaders
-    }
+      ...extraHeaders,
+    },
   });
 }
 
 function hasPermission(user, perm) {
   if (!user) return false;
-  if (user.role === "admin" || (Array.isArray(user.permissions) && user.permissions.includes("all"))) {
+  const perms = safeParsePermissions(user.permissions);
+  if (user.role === "admin" || perms.includes("all")) {
     return true;
   }
-  return Array.isArray(user.permissions) && user.permissions.includes(perm);
+  return perms.includes(perm);
 }
 
 function calculateGPA(marksObj) {
-  const entries = Object.values(marksObj).map(Number);
+  const entries = Object.values(marksObj || {}).map(Number);
   if (entries.length === 0) return { total: 0, gpa: 0, grade: "F" };
   let total = 0;
   let totalPoints = 0;
@@ -105,7 +125,9 @@ export async function onRequest(context) {
       for (const r of settingsRows.results) settings[r.setting_key] = r.setting_value;
 
       const notices = await db.prepare("SELECT * FROM notices ORDER BY is_urgent DESC, id DESC LIMIT 20").all();
-      const teachers = await db.prepare("SELECT id, full_name, designation, phone, role FROM users WHERE role IN ('headteacher','teacher') AND active = 1").all();
+      const teachers = await db
+        .prepare("SELECT id, full_name, designation, phone, role FROM users WHERE role IN ('headteacher','teacher') AND active = 1")
+        .all();
       const gallery = await db.prepare("SELECT * FROM gallery ORDER BY id DESC LIMIT 12").all();
       const studentCount = await db.prepare("SELECT COUNT(*) as cnt FROM students").first();
 
@@ -116,8 +138,8 @@ export async function onRequest(context) {
         gallery: gallery.results,
         stats: {
           students: studentCount ? studentCount.cnt : 0,
-          teachers: teachers.results.length
-        }
+          teachers: teachers.results.length,
+        },
       });
     }
 
@@ -132,41 +154,64 @@ export async function onRequest(context) {
         return jsonResponse({ error: "শ্রেণি ও রোল নম্বর প্রদান করুন।" }, 400);
       }
 
-      const student = await db.prepare(
-        "SELECT * FROM students WHERE class_name = ? AND roll_no = ? AND session_year = ?"
-      ).bind(className, rollNo, sessionYear).first();
+      const student = await db
+        .prepare("SELECT * FROM students WHERE class_name = ? AND roll_no = ? AND session_year = ?")
+        .bind(className, rollNo, sessionYear)
+        .first();
 
-      const result = await db.prepare(
-        "SELECT * FROM results WHERE class_name = ? AND roll_no = ? AND exam_name = ? AND session_year = ? AND published = 1"
-      ).bind(className, rollNo, examName, sessionYear).first();
+      const result = await db
+        .prepare(
+          "SELECT * FROM results WHERE class_name = ? AND roll_no = ? AND exam_name = ? AND session_year = ? AND published = 1"
+        )
+        .bind(className, rollNo, examName, sessionYear)
+        .first();
 
       if (!result) {
-        return jsonResponse({ error: "এই রোল বা শ্রেণির প্রকাশিত ফলাফল পাওয়া যায়নি।" }, 404);
+        return jsonResponse({ error: "এই রোল বা শ্রেণির প্রকাশিত ফলাফল পাওয়া যায়নি।" }, 404);
       }
 
       return jsonResponse({
         student: student || { name: "শিক্ষার্থী", roll_no: rollNo, class_name: className, session_year: sessionYear },
         result: {
           ...result,
-          marks: JSON.parse(result.marks_json)
-        }
+          marks: JSON.parse(result.marks_json || "{}"),
+        },
       });
     }
 
     // 3. AUTH: LOGIN
     if (path === "auth/login" && method === "POST") {
       const body = await request.json();
-      const { username, password } = body;
+      const { username, password } = body || {};
       if (!username || !password) {
-        return jsonResponse({ error: "ইউজারনেম এবং পাসওয়ার্ড দিন।" }, 400);
+        return jsonResponse({ error: "ইউজারনেম এবং পাসওয়ার্ড দিন।" }, 400);
       }
-      const passHash = await sha256Hex(password);
-      const user = await db.prepare(
-        "SELECT id, username, full_name, designation, role, permissions, linked_student_roll, linked_student_class, active FROM users WHERE username = ? AND password_hash = ?"
-      ).bind(username.trim(), passHash).first();
 
-      if (!user || user.active !== 1) {
-        return jsonResponse({ error: "ভুল ইউজারনেম অথবা পাসওয়ার্ড!" }, 401);
+      const cleanUser = String(username).trim();
+      const cleanPass = String(password);
+      const passHash = await sha256Hex(cleanPass);
+
+      const user = await db
+        .prepare(
+          "SELECT id, username, password_hash, full_name, designation, role, permissions, linked_student_roll, linked_student_class, active FROM users WHERE username = ?"
+        )
+        .bind(cleanUser)
+        .first();
+
+      const isValidHash = user && user.password_hash === passHash;
+      const isValidPlain = user && user.password_hash === cleanPass;
+
+      if (!user || (!isValidHash && !isValidPlain)) {
+        return jsonResponse({ error: "ভুল ইউজারনেম অথবা পাসওয়ার্ড!" }, 401);
+      }
+
+      if (user.active !== 1) {
+        return jsonResponse({ error: "আপনার অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।" }, 403);
+      }
+
+      // If plain text matched once, automatically upgrade stored hash to SHA-256
+      if (!isValidHash && isValidPlain) {
+        await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(passHash, user.id).run();
       }
 
       const sessionData = {
@@ -175,37 +220,43 @@ export async function onRequest(context) {
         full_name: user.full_name,
         designation: user.designation,
         role: user.role,
-        permissions: JSON.parse(user.permissions || "[]"),
+        permissions: safeParsePermissions(user.permissions),
         linked_student_roll: user.linked_student_roll,
         linked_student_class: user.linked_student_class,
-        exp: Date.now() + 1000 * 60 * 60 * 12 // 12 hours
+        exp: Date.now() + 1000 * 60 * 60 * 12, // 12 hours
       };
 
       const token = await signSession(sessionData, secret);
-      return jsonResponse({ user: sessionData }, 200, {
-        "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`
-      });
+      return jsonResponse(
+        { user: sessionData },
+        200,
+        {
+          "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200`,
+        }
+      );
     }
 
     // 4. AUTH: CURRENT SESSION & LOGOUT
     if (path === "auth/me" && method === "GET") {
       if (!currentUser) return jsonResponse({ user: null }, 200);
-      // Re-fetch fresh permissions from DB so admin changes apply immediately
-      const fresh = await db.prepare(
-        "SELECT id, username, full_name, designation, role, permissions, linked_student_roll, linked_student_class, active FROM users WHERE id = ?"
-      ).bind(currentUser.id).first();
+      const fresh = await db
+        .prepare(
+          "SELECT id, username, full_name, designation, role, permissions, linked_student_roll, linked_student_class, active FROM users WHERE id = ?"
+        )
+        .bind(currentUser.id)
+        .first();
       if (!fresh || fresh.active !== 1) return jsonResponse({ user: null }, 200);
       return jsonResponse({
         user: {
           ...fresh,
-          permissions: JSON.parse(fresh.permissions || "[]")
-        }
+          permissions: safeParsePermissions(fresh.permissions),
+        },
       });
     }
 
     if (path === "auth/logout" && method === "POST") {
       return jsonResponse({ ok: true }, 200, {
-        "Set-Cookie": `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+        "Set-Cookie": `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
       });
     }
 
@@ -214,24 +265,24 @@ export async function onRequest(context) {
       return jsonResponse({ error: "অননুমোদিত প্রবেশ। অনুগ্রহ করে লগইন করুন।" }, 401);
     }
 
-    // Refresh user permissions from DB on every protected write/read
     const dbUser = await db.prepare("SELECT * FROM users WHERE id = ? AND active = 1").bind(currentUser.id).first();
-    if (!dbUser) return jsonResponse({ error: "অ্যাকাউন্ট নিষ্ক্রিয়।" }, 403);
-    dbUser.permissions = JSON.parse(dbUser.permissions || "[]");
+    if (!dbUser) return jsonResponse({ error: "অ্যাকাউন্ট নিষ্ক্রিয়।" }, 403);
+    dbUser.permissions = safeParsePermissions(dbUser.permissions);
 
     // 5. CHANGE OWN PASSWORD
     if (path === "auth/change-password" && method === "POST") {
       const { old_password, new_password } = await request.json();
-      if (!new_password || new_password.length < 4) {
-        return jsonResponse({ error: "নতুন পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।" }, 400);
+      if (!new_password || String(new_password).length < 4) {
+        return jsonResponse({ error: "নতুন পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।" }, 400);
       }
       const oldHash = await sha256Hex(old_password || "");
-      if (oldHash !== dbUser.password_hash) {
-        return jsonResponse({ error: "বর্তমান পাসওয়ার্ড সঠিক নয়।" }, 400);
+      const oldMatches = oldHash === dbUser.password_hash || (old_password || "") === dbUser.password_hash;
+      if (!oldMatches) {
+        return jsonResponse({ error: "বর্তমান পাসওয়ার্ড সঠিক নয়।" }, 400);
       }
-      const newHash = await sha256Hex(new_password);
+      const newHash = await sha256Hex(String(new_password));
       await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, dbUser.id).run();
-      return jsonResponse({ ok: true, message: "পাসওয়ার্ড সফলভাবে পরিবর্তিত হয়েছে।" });
+      return jsonResponse({ ok: true, message: "পাসওয়ার্ড সফলভাবে পরিবর্তিত হয়েছে।" });
     }
 
     // 6. GUARDIAN PORTAL DATA
@@ -241,37 +292,55 @@ export async function onRequest(context) {
       if (!roll || !cls) {
         return jsonResponse({ error: "আপনার অ্যাকাউন্টের সাথে কোনো শিক্ষার্থী সংযুক্ত নেই।" }, 400);
       }
-      const student = await db.prepare("SELECT * FROM students WHERE roll_no = ? AND class_name = ?").bind(roll, cls).first();
-      const results = await db.prepare("SELECT * FROM results WHERE roll_no = ? AND class_name = ? ORDER BY id DESC").bind(roll, cls).all();
-      const attendance = await db.prepare("SELECT * FROM attendance WHERE roll_no = ? AND class_name = ? ORDER BY att_date DESC LIMIT 30").bind(roll, cls).all();
+      const student = await db
+        .prepare("SELECT * FROM students WHERE roll_no = ? AND class_name = ?")
+        .bind(roll, cls)
+        .first();
+      const results = await db
+        .prepare("SELECT * FROM results WHERE roll_no = ? AND class_name = ? ORDER BY id DESC")
+        .bind(roll, cls)
+        .all();
+      const attendance = await db
+        .prepare("SELECT * FROM attendance WHERE roll_no = ? AND class_name = ? ORDER BY att_date DESC LIMIT 30")
+        .bind(roll, cls)
+        .all();
 
       return jsonResponse({
         student,
-        results: results.results.map(r => ({ ...r, marks: JSON.parse(r.marks_json) })),
-        attendance: attendance.results
+        results: results.results.map((r) => ({ ...r, marks: JSON.parse(r.marks_json || "{}") })),
+        attendance: attendance.results,
       });
     }
 
     // 7. ADMIN ONLY: SITE SETTINGS
     if (path === "admin/settings" && method === "POST") {
-      if (dbUser.role !== "admin") return jsonResponse({ error: "শুধুমাত্র অ্যাডমিন সাইট সেটিংস পরিবর্তন করতে পারবেন।" }, 403);
-      const updates = await request.json();
-      for (const [k, v] of Object.entries(updates)) {
-        await db.prepare("INSERT OR REPLACE INTO site_settings (setting_key, setting_value) VALUES (?, ?)").bind(k, String(v)).run();
+      if (dbUser.role !== "admin") {
+        return jsonResponse({ error: "শুধুমাত্র অ্যাডমিন সাইট সেটিংস পরিবর্তন করতে পারবেন।" }, 403);
       }
-      return jsonResponse({ ok: true, message: "ওয়েবসাইটের তথ্য সফলভাবে আপডেট হয়েছে।" });
+      const updates = await request.json();
+      for (const [k, v] of Object.entries(updates || {})) {
+        await db
+          .prepare("INSERT OR REPLACE INTO site_settings (setting_key, setting_value) VALUES (?, ?)")
+          .bind(k, String(v))
+          .run();
+      }
+      return jsonResponse({ ok: true, message: "ওয়েবসাইটের তথ্য সফলভাবে আপডেট হয়েছে।" });
     }
 
     // 8. ADMIN ONLY: USER & PERMISSION MANAGEMENT (RBAC)
     if (path === "admin/users") {
-      if (dbUser.role !== "admin") return jsonResponse({ error: "শুধুমাত্র অ্যাডমিন ইউজার ও এক্সেস নিয়ন্ত্রণ করতে পারবেন।" }, 403);
+      if (dbUser.role !== "admin") {
+        return jsonResponse({ error: "শুধুমাত্র অ্যাডমিন ইউজার ও এক্সেস নিয়ন্ত্রণ করতে পারবেন।" }, 403);
+      }
 
       if (method === "GET") {
-        const users = await db.prepare(
-          "SELECT id, username, full_name, designation, phone, role, permissions, linked_student_roll, linked_student_class, active FROM users ORDER BY id ASC"
-        ).all();
+        const users = await db
+          .prepare(
+            "SELECT id, username, full_name, designation, phone, role, permissions, linked_student_roll, linked_student_class, active FROM users ORDER BY id ASC"
+          )
+          .all();
         return jsonResponse({
-          users: users.results.map(u => ({ ...u, permissions: JSON.parse(u.permissions || "[]") }))
+          users: users.results.map((u) => ({ ...u, permissions: safeParsePermissions(u.permissions) })),
         });
       }
 
@@ -280,54 +349,68 @@ export async function onRequest(context) {
         if (!b.username || !b.full_name || !b.role) {
           return jsonResponse({ error: "ইউজারনেম, নাম ও পদবি/রোল আবশ্যক।" }, 400);
         }
-        const passHash = await sha256Hex(b.password || "123456");
-        const permsJson = JSON.stringify(b.permissions || []);
-        await db.prepare(
-          "INSERT INTO users (username, password_hash, full_name, designation, phone, role, permissions, linked_student_roll, linked_student_class, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)"
-        ).bind(
-          b.username.trim(),
-          passHash,
-          b.full_name.trim(),
-          b.designation || "",
-          b.phone || "",
-          b.role,
-          permsJson,
-          b.linked_student_roll || null,
-          b.linked_student_class || null
-        ).run();
-        return jsonResponse({ ok: true, message: "নতুন ব্যবহারকারী তৈরি হয়েছে।" });
+        const cleanUsername = String(b.username).trim();
+        const existing = await db.prepare("SELECT id FROM users WHERE username = ?").bind(cleanUsername).first();
+        if (existing) {
+          return jsonResponse({ error: "এই ইউজারনেমটি ইতিমধ্যে ব্যবহৃত হয়েছে।" }, 409);
+        }
+
+        const passHash = await sha256Hex(String(b.password || "123456"));
+        const permsJson = JSON.stringify(safeParsePermissions(b.permissions));
+        await db
+          .prepare(
+            "INSERT INTO users (username, password_hash, full_name, designation, phone, role, permissions, linked_student_roll, linked_student_class, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)"
+          )
+          .bind(
+            cleanUsername,
+            passHash,
+            String(b.full_name).trim(),
+            b.designation || "",
+            b.phone || "",
+            b.role,
+            permsJson,
+            b.linked_student_roll || null,
+            b.linked_student_class || null
+          )
+          .run();
+        return jsonResponse({ ok: true, message: "নতুন ব্যবহারকারী তৈরি হয়েছে।" });
       }
 
       if (method === "PUT") {
         const b = await request.json();
-        if (!b.id) return jsonResponse({ error: "ইউজার আইডি প্রয়োজন।" }, 400);
-        const permsJson = JSON.stringify(b.permissions || []);
-        await db.prepare(
-          "UPDATE users SET full_name = ?, designation = ?, phone = ?, role = ?, permissions = ?, linked_student_roll = ?, linked_student_class = ?, active = ? WHERE id = ?"
-        ).bind(
-          b.full_name,
-          b.designation || "",
-          b.phone || "",
-          b.role,
-          permsJson,
-          b.linked_student_roll || null,
-          b.linked_student_class || null,
-          b.active ? 1 : 0,
-          b.id
-        ).run();
+        if (!b.id) return jsonResponse({ error: "ইউজার আইডি প্রয়োজন।" }, 400);
+        const permsJson = JSON.stringify(safeParsePermissions(b.permissions));
+        await db
+          .prepare(
+            "UPDATE users SET full_name = ?, designation = ?, phone = ?, role = ?, permissions = ?, linked_student_roll = ?, linked_student_class = ?, active = ? WHERE id = ?"
+          )
+          .bind(
+            b.full_name,
+            b.designation || "",
+            b.phone || "",
+            b.role,
+            permsJson,
+            b.linked_student_roll || null,
+            b.linked_student_class || null,
+            b.active ? 1 : 0,
+            b.id
+          )
+          .run();
 
-        if (b.new_password && b.new_password.trim().length >= 4) {
-          const newHash = await sha256Hex(b.new_password.trim());
+        if (b.new_password && String(b.new_password).trim().length >= 4) {
+          const newHash = await sha256Hex(String(b.new_password).trim());
           await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, b.id).run();
         }
-        return jsonResponse({ ok: true, message: "ইউজার এক্সেস ও তথ্য আপডেট হয়েছে।" });
+        return jsonResponse({ ok: true, message: "ইউজার এক্সেস ও তথ্য আপডেট হয়েছে।" });
       }
 
       if (method === "DELETE") {
         const id = url.searchParams.get("id");
-        if (Number(id) === dbUser.id) return jsonResponse({ error: "নিজের অ্যাডমিন অ্যাকাউন্ট ডিলিট করা যাবে না।" }, 400);
+        if (Number(id) === dbUser.id) {
+          return jsonResponse({ error: "নিজের অ্যাডমিন অ্যাকাউন্ট ডিলিট করা যাবে না।" }, 400);
+        }
         await db.prepare("DELETE FROM users WHERE id = ?").bind(id).run();
-        return jsonResponse({ ok: true, message: "ইউজার ডিলিট করা হয়েছে।" });
+        return jsonResponse({ ok: true, message: "ইউজার ডিলিট করা হয়েছে।" });
       }
     }
 
@@ -338,15 +421,25 @@ export async function onRequest(context) {
       }
       if (method === "POST") {
         const b = await request.json();
-        await db.prepare(
-          "INSERT INTO notices (title, category, content, publish_date, is_urgent, created_by) VALUES (?, ?, ?, ?, ?, ?)"
-        ).bind(b.title, b.category || "সাধারণ নোটিশ", b.content, b.publish_date || new Date().toISOString().slice(0, 10), b.is_urgent ? 1 : 0, dbUser.username).run();
-        return jsonResponse({ ok: true, message: "নতুন নোটিশ প্রকাশিত হয়েছে।" });
+        await db
+          .prepare(
+            "INSERT INTO notices (title, category, content, publish_date, is_urgent, created_by) VALUES (?, ?, ?, ?, ?, ?)"
+          )
+          .bind(
+            b.title,
+            b.category || "সাধারণ নোটিশ",
+            b.content,
+            b.publish_date || new Date().toISOString().slice(0, 10),
+            b.is_urgent ? 1 : 0,
+            dbUser.username
+          )
+          .run();
+        return jsonResponse({ ok: true, message: "নতুন নোটিশ প্রকাশিত হয়েছে।" });
       }
       if (method === "DELETE") {
         const id = url.searchParams.get("id");
         await db.prepare("DELETE FROM notices WHERE id = ?").bind(id).run();
-        return jsonResponse({ ok: true, message: "নোটিশ মুছে ফেলা হয়েছে।" });
+        return jsonResponse({ ok: true, message: "নোটিশ মুছে ফেলা হয়েছে।" });
       }
     }
 
@@ -366,15 +459,28 @@ export async function onRequest(context) {
       if (method === "POST") {
         const b = await request.json();
         const uid = `STU-${b.session_year || "2026"}-${b.roll_no}-${Math.floor(100 + Math.random() * 900)}`;
-        await db.prepare(
-          "INSERT OR REPLACE INTO students (student_uid, roll_no, class_name, section, name, father_name, mother_name, guardian_phone, session_year) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ).bind(uid, b.roll_no, b.class_name, b.section || "ক", b.name, b.father_name || "", b.mother_name || "", b.guardian_phone || "", b.session_year || "2026").run();
-        return jsonResponse({ ok: true, message: "শিক্ষার্থীর তথ্য সংরক্ষিত হয়েছে।" });
+        await db
+          .prepare(
+            "INSERT OR REPLACE INTO students (student_uid, roll_no, class_name, section, name, father_name, mother_name, guardian_phone, session_year) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          )
+          .bind(
+            uid,
+            b.roll_no,
+            b.class_name,
+            b.section || "ক",
+            b.name,
+            b.father_name || "",
+            b.mother_name || "",
+            b.guardian_phone || "",
+            b.session_year || "2026"
+          )
+          .run();
+        return jsonResponse({ ok: true, message: "শিক্ষার্থীর তথ্য সংরক্ষিত হয়েছে।" });
       }
       if (method === "DELETE") {
         const id = url.searchParams.get("id");
         await db.prepare("DELETE FROM students WHERE id = ?").bind(id).run();
-        return jsonResponse({ ok: true, message: "শিক্ষার্থী তালিকা থেকে মুছে ফেলা হয়েছে।" });
+        return jsonResponse({ ok: true, message: "শিক্ষার্থী তালিকা থেকে মুছে ফেলা হয়েছে।" });
       }
     }
 
@@ -382,7 +488,9 @@ export async function onRequest(context) {
     if (path === "manage/results") {
       if (method === "GET") {
         const rows = await db.prepare("SELECT * FROM results ORDER BY id DESC LIMIT 100").all();
-        return jsonResponse({ results: rows.results.map(r => ({ ...r, marks: JSON.parse(r.marks_json) })) });
+        return jsonResponse({
+          results: rows.results.map((r) => ({ ...r, marks: JSON.parse(r.marks_json || "{}") })),
+        });
       }
       if (!hasPermission(dbUser, "manage_results")) {
         return jsonResponse({ error: "আপনার রেজাল্ট তৈরি বা নম্বর ইনপুটের অনুমতি (Access) নেই।" }, 403);
@@ -390,18 +498,34 @@ export async function onRequest(context) {
       if (method === "POST") {
         const b = await request.json();
         const calc = calculateGPA(b.marks);
-        await db.prepare(
-          `INSERT INTO results (roll_no, class_name, exam_name, session_year, marks_json, total_marks, gpa, grade, published, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-           ON CONFLICT(roll_no, class_name, exam_name, session_year)
-           DO UPDATE SET marks_json=excluded.marks_json, total_marks=excluded.total_marks, gpa=excluded.gpa, grade=excluded.grade, updated_by=excluded.updated_by, updated_at=CURRENT_TIMESTAMP`
-        ).bind(b.roll_no, b.class_name, b.exam_name || "বার্ষিক পরীক্ষা", b.session_year || "2026", JSON.stringify(b.marks), calc.total, calc.gpa, calc.grade, dbUser.username).run();
-        return jsonResponse({ ok: true, message: `ফলাফল সংরক্ষিত হয়েছে (মোট: ${calc.total}, GPA: ${calc.gpa}, গ্রেড: ${calc.grade})।` });
+        await db
+          .prepare(
+            `INSERT INTO results (roll_no, class_name, exam_name, session_year, marks_json, total_marks, gpa, grade, published, updated_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(roll_no, class_name, exam_name, session_year)
+             DO UPDATE SET marks_json=excluded.marks_json, total_marks=excluded.total_marks, gpa=excluded.gpa, grade=excluded.grade, updated_by=excluded.updated_by, updated_at=CURRENT_TIMESTAMP`
+          )
+          .bind(
+            b.roll_no,
+            b.class_name,
+            b.exam_name || "বার্ষিক পরীক্ষা",
+            b.session_year || "2026",
+            JSON.stringify(b.marks || {}),
+            calc.total,
+            calc.gpa,
+            calc.grade,
+            dbUser.username
+          )
+          .run();
+        return jsonResponse({
+          ok: true,
+          message: `ফলাফল সংরক্ষিত হয়েছে (মোট: ${calc.total}, GPA: ${calc.gpa}, গ্রেড: ${calc.grade})।`,
+        });
       }
       if (method === "DELETE") {
         const id = url.searchParams.get("id");
         await db.prepare("DELETE FROM results WHERE id = ?").bind(id).run();
-        return jsonResponse({ ok: true, message: "ফলাফল মুছে ফেলা হয়েছে।" });
+        return jsonResponse({ ok: true, message: "ফলাফল মুছে ফেলা হয়েছে।" });
       }
     }
 
@@ -410,23 +534,29 @@ export async function onRequest(context) {
       if (method === "GET") {
         const date = url.searchParams.get("att_date") || new Date().toISOString().slice(0, 10);
         const cls = url.searchParams.get("class_name") || "নবম";
-        const rows = await db.prepare("SELECT * FROM attendance WHERE att_date = ? AND class_name = ?").bind(date, cls).all();
+        const rows = await db
+          .prepare("SELECT * FROM attendance WHERE att_date = ? AND class_name = ?")
+          .bind(date, cls)
+          .all();
         return jsonResponse({ attendance: rows.results });
       }
       if (!hasPermission(dbUser, "manage_attendance")) {
-        return jsonResponse({ error: "আপনার হাজিরা নেওয়ার অনুমতি (Access) নেই।" }, 403);
+        return jsonResponse({ error: "আপনার হাজিরা নেওয়ার অনুমতি (Access) নেই।" }, 403);
       }
       if (method === "POST") {
-        const b = await request.json(); // { att_date, class_name, records: [{roll_no, status}] }
-        for (const rec of b.records) {
-          await db.prepare(
-            `INSERT INTO attendance (att_date, class_name, roll_no, status, marked_by)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(att_date, class_name, roll_no)
-             DO UPDATE SET status=excluded.status, marked_by=excluded.marked_by`
-          ).bind(b.att_date, b.class_name, rec.roll_no, rec.status, dbUser.username).run();
+        const b = await request.json();
+        for (const rec of b.records || []) {
+          await db
+            .prepare(
+              `INSERT INTO attendance (att_date, class_name, roll_no, status, marked_by)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(att_date, class_name, roll_no)
+               DO UPDATE SET status=excluded.status, marked_by=excluded.marked_by`
+            )
+            .bind(b.att_date, b.class_name, rec.roll_no, rec.status, dbUser.username)
+            .run();
         }
-        return jsonResponse({ ok: true, message: "দৈনিক উপস্থিতি সংরক্ষিত হয়েছে।" });
+        return jsonResponse({ ok: true, message: "দৈনিক উপস্থিতি সংরক্ষিত হয়েছে।" });
       }
     }
 
@@ -437,17 +567,20 @@ export async function onRequest(context) {
       }
       if (method === "POST") {
         const b = await request.json();
-        await db.prepare("INSERT INTO gallery (title, image_url, caption) VALUES (?, ?, ?)").bind(b.title, b.image_url, b.caption || "").run();
-        return jsonResponse({ ok: true, message: "গ্যালারিতে ছবি যুক্ত হয়েছে।" });
+        await db
+          .prepare("INSERT INTO gallery (title, image_url, caption) VALUES (?, ?, ?)")
+          .bind(b.title, b.image_url, b.caption || "")
+          .run();
+        return jsonResponse({ ok: true, message: "গ্যালারিতে ছবি যুক্ত হয়েছে।" });
       }
       if (method === "DELETE") {
         const id = url.searchParams.get("id");
         await db.prepare("DELETE FROM gallery WHERE id = ?").bind(id).run();
-        return jsonResponse({ ok: true, message: "ছবি মুছে ফেলা হয়েছে।" });
+        return jsonResponse({ ok: true, message: "ছবি মুছে ফেলা হয়েছে।" });
       }
     }
 
-    return jsonResponse({ error: "API রুট খুঁজে পাওয়া যায়নি।" }, 404);
+    return jsonResponse({ error: "API রুট খুঁজে পাওয়া যায়নি।" }, 404);
   } catch (err) {
     return jsonResponse({ error: "সার্ভার ত্রুটি: " + err.message }, 500);
   }
